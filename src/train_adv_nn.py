@@ -58,8 +58,9 @@ class Config:
     hidden1 = 128
     hidden2 = 64
     epsilon_max = 0.10
-    pgd_steps = 5
-    pgd_step_size = 0.02
+    pgd_steps = 10
+    pgd_restarts = 5
+    curriculum_ramp_epochs = 10
     lambda_align = 0.01
     lambda_smooth = 0.01
     patience = 8
@@ -118,12 +119,17 @@ def load_data(path, target, drop_columns, benign_labels, attack_labels):
     if target not in df.columns:
         raise ValueError(f"Target '{target}' not found. Columns: {list(df.columns)}")
 
+    # Count both explicit missing values and positive/negative infinity.
+    missing_counts = df.isna().sum()
+    for col in df.select_dtypes(include=[np.number]).columns:
+        missing_counts.loc[col] += int(np.isinf(df[col].to_numpy(dtype=float)).sum())
+
     audit = {
         "source": str(path),
         "sha256": sha256_file(path),
         "rows_before_deduplication": int(len(df)),
         "columns": list(df.columns),
-        "missing_by_column": df.isna().sum().astype(int).to_dict(),
+        "missing_or_infinite_by_column": missing_counts.astype(int).to_dict(),
         "duplicate_rows": int(df.duplicated().sum()),
     }
 
@@ -223,30 +229,176 @@ def make_numeric_mask(feature_names, device):
     return torch.tensor(mask, dtype=torch.float32, device=device)
 
 
-def pgd_attack(model, x, y, epsilon, steps, step_size, mask):
+
+def project_perturbation(adv, original, epsilon, mask):
+    """Project adversarial samples into the permitted L-infinity region."""
+    lower = original - epsilon * mask
+    upper = original + epsilon * mask
+    return torch.maximum(torch.minimum(adv, upper), lower)
+
+
+def pgd_attack(
+    model, x, y, epsilon, steps, step_size, mask,
+    random_start=True
+):
+    if epsilon < 0 or steps < 1 or step_size < 0:
+        raise ValueError("PGD requires epsilon >= 0, steps >= 1 and step_size >= 0.")
+
+    was_training = model.training
     model.eval()
+
     original = x.detach()
-    adv = original + torch.empty_like(original).uniform_(-epsilon, epsilon) * mask
-    adv = torch.maximum(torch.minimum(adv, original + epsilon * mask),
-                        original - epsilon * mask)
+
+    if random_start:
+        delta = torch.empty_like(original).uniform_(
+            -epsilon, epsilon
+        ) * mask
+        adv = original + delta
+    else:
+        adv = original.clone()
+
+    adv = project_perturbation(adv, original, epsilon, mask)
 
     for _ in range(steps):
-        adv.requires_grad_(True)
+        adv = adv.detach().requires_grad_(True)
+
         loss = F.cross_entropy(model(adv), y)
         grad = torch.autograd.grad(loss, adv)[0]
+
         with torch.no_grad():
-            adv = adv.detach() + step_size * grad.sign() * mask
-            adv = torch.maximum(torch.minimum(adv, original + epsilon * mask),
-                                original - epsilon * mask)
+            adv = adv + step_size * grad.sign() * mask
+            adv = project_perturbation(
+                adv, original, epsilon, mask
+            )
+
+    model.train(was_training)
     return adv.detach()
 
 
-def fgsm_attack(model, x, y, epsilon, mask):
+def pgd_attack_restarts(
+    model, x, y, epsilon, steps, step_size, mask, restarts=5
+):
+    """Return the highest-cross-entropy PGD candidate per sample."""
+    if restarts < 1:
+        raise ValueError("restarts must be at least 1.")
+
+    was_training = model.training
     model.eval()
-    adv = x.detach().clone().requires_grad_(True)
+    best_adv = x.detach().clone()
+
+    with torch.no_grad():
+        best_loss = F.cross_entropy(model(best_adv), y, reduction="none")
+
+    for _ in range(restarts):
+        candidate = pgd_attack(
+            model=model, x=x, y=y, epsilon=epsilon,
+            steps=steps, step_size=step_size, mask=mask,
+            random_start=True
+        )
+        with torch.no_grad():
+            candidate_loss = F.cross_entropy(
+                model(candidate), y, reduction="none"
+            )
+            improve = candidate_loss > best_loss
+            best_loss = torch.where(improve, candidate_loss, best_loss)
+            best_adv = torch.where(
+                improve.unsqueeze(1), candidate, best_adv
+            )
+
+    model.train(was_training)
+    return best_adv.detach()
+
+
+def fgsm_attack(model, x, y, epsilon, mask):
+    if epsilon < 0:
+        raise ValueError("FGSM epsilon must be non-negative.")
+
+    was_training = model.training
+    model.eval()
+
+    original = x.detach()
+    adv = original.clone().requires_grad_(True)
+
     loss = F.cross_entropy(model(adv), y)
     grad = torch.autograd.grad(loss, adv)[0]
-    return (adv.detach() + epsilon * grad.sign() * mask).detach()
+
+    with torch.no_grad():
+        adv = original + epsilon * grad.sign() * mask
+        adv = project_perturbation(
+            adv, original, epsilon, mask
+        )
+
+    model.train(was_training)
+    return adv.detach()
+
+
+def inspect_attack(model, x, y, mask, epsilon, cfg, device):
+    """
+    Compare clean, FGSM and PGD samples.
+
+    Checks:
+      - L-infinity perturbation magnitude
+      - One-hot/non-numeric feature changes
+      - Prediction changes
+      - Cross-entropy loss changes
+    """
+    model.eval()
+
+    with torch.no_grad():
+        clean_logits = model(x)
+        clean_predictions = clean_logits.argmax(dim=1)
+        clean_loss = F.cross_entropy(clean_logits, y).item()
+
+    x_fgsm = fgsm_attack(model, x, y, epsilon, mask)
+
+    x_pgd = pgd_attack(
+        model, x, y,
+        epsilon=epsilon,
+        steps=cfg.pgd_steps,
+        step_size=epsilon / 4.0,
+        mask=mask,
+        random_start=True
+    )
+
+    def report(name, x_adv):
+        delta = x_adv - x
+
+        linf = delta.abs().max().item()
+        eligible_linf = (
+            delta.abs() * mask
+        ).max().item()
+
+        excluded_change = (
+            delta.abs() * (1.0 - mask)
+        ).max().item()
+
+        with torch.no_grad():
+            logits = model(x_adv)
+            predictions = logits.argmax(dim=1)
+            loss = F.cross_entropy(logits, y).item()
+
+        changed = (
+            predictions != clean_predictions
+        ).sum().item()
+
+        print(f"\n{name}")
+        print(f"  Overall L-inf: {linf:.6f}")
+        print(f"  Numeric L-inf: {eligible_linf:.6f}")
+        print(f"  Excluded feature change: {excluded_change:.8f}")
+        print(f"  CE loss: {loss:.6f}")
+        print(f"  Changed predictions: {changed}/{len(y)}")
+
+        assert eligible_linf <= epsilon + 1e-5
+        assert excluded_change <= 1e-6
+
+    print("\n========== ATTACK DIAGNOSTICS ==========")
+    print(f"Epsilon: {epsilon}")
+    print(f"Clean CE loss: {clean_loss:.6f}")
+
+    report("FGSM", x_fgsm)
+    report("PGD", x_pgd)
+
+    print("========================================\n")
 
 
 def evaluate_loss(model, loader, device):
@@ -290,8 +442,12 @@ def train_baseline(model, train_loader, val_loader, cfg, device, out_dir):
             print("[BASELINE] Early stopping.", flush=True)
             break
     (out_dir / "history.json").write_text(json.dumps(history, indent=2))
-    model.load_state_dict(torch.load(out_dir / "best_model.pt",
-                                     map_location=device, weights_only=True))
+    try:
+        state = torch.load(out_dir / "best_model.pt",
+                           map_location=device, weights_only=True)
+    except TypeError:  # compatibility with older PyTorch versions
+        state = torch.load(out_dir / "best_model.pt", map_location=device)
+    model.load_state_dict(state)
     return model
 
 
@@ -300,15 +456,22 @@ def train_adv_nn(model, train_loader, val_loader, mask, cfg, device, out_dir):
                                  weight_decay=cfg.weight_decay)
     best, stale, history = float("inf"), 0, []
     for epoch in range(cfg.epochs):
-        epsilon = cfg.epsilon_max * (epoch + 1) / cfg.epochs
+        ramp_epochs = max(1, min(cfg.curriculum_ramp_epochs, cfg.epochs))
+        epsilon = cfg.epsilon_max * min((epoch + 1) / ramp_epochs, 1.0)
         model.train()
         totals = np.zeros(5, dtype=np.float64)
         start = time.time()
 
         for xb, yb in train_loader:
             xb, yb = xb.to(device), yb.to(device)
-            x_adv = pgd_attack(model, xb, yb, epsilon,
-                               cfg.pgd_steps, cfg.pgd_step_size, mask)
+
+            step_size = epsilon / 4.0
+            x_adv = pgd_attack(
+                model, xb, yb, epsilon,
+                steps=cfg.pgd_steps,
+                step_size=step_size,
+                mask=mask
+            )
 
             x_clean = xb.detach().clone().requires_grad_(True)
             x_adv = x_adv.detach().clone().requires_grad_(True)
@@ -366,8 +529,12 @@ def train_adv_nn(model, train_loader, val_loader, mask, cfg, device, out_dir):
             break
 
     (out_dir / "history.json").write_text(json.dumps(history, indent=2))
-    model.load_state_dict(torch.load(out_dir / "best_model.pt",
-                                     map_location=device, weights_only=True))
+    try:
+        state = torch.load(out_dir / "best_model.pt",
+                           map_location=device, weights_only=True)
+    except TypeError:  # compatibility with older PyTorch versions
+        state = torch.load(out_dir / "best_model.pt", map_location=device)
+    model.load_state_dict(state)
     return model
 
 
@@ -379,8 +546,20 @@ def evaluate(model, loader, mask, device, attack, epsilon, cfg):
         if attack == "fgsm":
             x_eval = fgsm_attack(model, xb, yb, epsilon, mask)
         elif attack == "pgd":
-            x_eval = pgd_attack(model, xb, yb, epsilon,
-                                cfg.pgd_steps, cfg.pgd_step_size, mask)
+            x_eval = pgd_attack(
+                model, xb, yb, epsilon,
+                steps=cfg.pgd_steps,
+                step_size=epsilon / 4.0,
+                mask=mask
+            )
+        elif attack == "pgd_multi":
+            x_eval = pgd_attack_restarts(
+                model, xb, yb, epsilon,
+                steps=cfg.pgd_steps,
+                step_size=epsilon / 4.0,
+                mask=mask,
+                restarts=cfg.pgd_restarts
+            )
         else:
             x_eval = xb
         with torch.no_grad():
@@ -416,6 +595,7 @@ def evaluate(model, loader, mask, device, attack, epsilon, cfg):
     return result
 
 
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", required=True, help="Path to labelled CSV")
@@ -431,56 +611,211 @@ def main():
     parser.add_argument("--batch-size", type=int, default=Config.batch_size)
     parser.add_argument("--seed", type=int, default=Config.seed)
     parser.add_argument("--epsilon-max", type=float, default=Config.epsilon_max)
+    parser.add_argument("--pgd-steps", type=int, default=Config.pgd_steps)
+    parser.add_argument("--pgd-restarts", type=int, default=Config.pgd_restarts)
+    parser.add_argument("--curriculum-ramp-epochs", type=int,
+                        default=Config.curriculum_ramp_epochs)
     parser.add_argument("--eval-epsilons", nargs="*", type=float,
                         default=[0.025, 0.05, 0.10])
     parser.add_argument("--output", default="artifacts")
     args = parser.parse_args()
 
     cfg = Config()
-    cfg.seed, cfg.epochs, cfg.batch_size = args.seed, args.epochs, args.batch_size
+    cfg.seed = args.seed
+    cfg.epochs = args.epochs
+    cfg.batch_size = args.batch_size
     cfg.epsilon_max = args.epsilon_max
+    cfg.pgd_steps = args.pgd_steps
+    cfg.pgd_restarts = args.pgd_restarts
+    cfg.curriculum_ramp_epochs = args.curriculum_ramp_epochs
+
+    if cfg.epochs < 1:
+        parser.error("--epochs must be at least 1.")
+    if cfg.batch_size < 1:
+        parser.error("--batch-size must be at least 1.")
+    if cfg.epsilon_max < 0:
+        parser.error("--epsilon-max must be non-negative.")
+    if cfg.pgd_steps < 1:
+        parser.error("--pgd-steps must be at least 1.")
+    if cfg.pgd_restarts < 1:
+        parser.error("--pgd-restarts must be at least 1.")
+    if cfg.curriculum_ramp_epochs < 1:
+        parser.error("--curriculum-ramp-epochs must be at least 1.")
+    if cfg.patience < 1:
+        parser.error("Early-stopping patience must be at least 1.")
+    if not args.eval_epsilons:
+        parser.error("--eval-epsilons must contain at least one value.")
+    if any(eps < 0 for eps in args.eval_epsilons):
+        parser.error("All --eval-epsilons values must be non-negative.")
+
     set_seed(cfg.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
+
     if device.type == "cuda":
         print(f"GPU: {torch.cuda.get_device_name(0)}")
 
     output = Path(args.output)
-    baseline_dir, adv_dir = output / "baseline", output / "adv_nn"
+    baseline_dir = output / "baseline"
+    adv_dir = output / "adv_nn"
+
     baseline_dir.mkdir(parents=True, exist_ok=True)
     adv_dir.mkdir(parents=True, exist_ok=True)
 
     data_path = Path(args.data)
+
     if not data_path.exists():
         raise FileNotFoundError(data_path)
 
+    # --------------------------------------------------
+    # 1. Load and audit dataset
+    # --------------------------------------------------
+
     X, y, audit = load_data(
-        data_path, args.target, args.drop_columns,
-        args.benign_labels, args.attack_labels
+        data_path,
+        args.target,
+        args.drop_columns,
+        args.benign_labels,
+        args.attack_labels
     )
+
     audit["class_distribution"] = {
-        str(k): int(v) for k, v in y.value_counts().sort_index().items()
+        str(k): int(v)
+        for k, v in y.value_counts().sort_index().items()
     }
-    (output / "dataset_audit.json").write_text(json.dumps(audit, indent=2,
-                                                          default=str))
-    print("Rows:", len(X), "features before encoding:", X.shape[1])
+
+    # Hashes efficiently identify candidate duplicate-feature groups.
+    # Exact row grouping is then applied only to those candidates.
+    feature_hashes = pd.util.hash_pandas_object(X, index=False)
+    hash_frame = pd.DataFrame({
+        "feature_hash": feature_hashes.to_numpy(),
+        "target": y.to_numpy()
+    })
+    candidate_hashes = hash_frame.groupby("feature_hash")["target"].nunique()
+    candidate_hashes = candidate_hashes[candidate_hashes > 1].index
+    candidate_positions = np.flatnonzero(
+        feature_hashes.isin(candidate_hashes).to_numpy()
+    )
+
+    if len(candidate_positions):
+        candidate_frame = X.iloc[candidate_positions].copy()
+        candidate_frame["_target_for_conflict_check"] = (
+            y.iloc[candidate_positions].to_numpy()
+        )
+
+        # Count distinct labels for each exact predictor-feature row.
+        conflict_group_sizes = candidate_frame.groupby(
+            list(X.columns), dropna=False
+        )["_target_for_conflict_check"].transform("nunique")
+
+        exact_conflict_mask = conflict_group_sizes > 1
+        conflicting_feature_groups = int(
+            candidate_frame.loc[exact_conflict_mask, X.columns]
+            .drop_duplicates()
+            .shape[0]
+        )
+
+        # Export only records belonging to exact conflicting feature groups.
+        conflict_export = candidate_frame.loc[exact_conflict_mask].copy()
+        conflict_export = conflict_export.rename(
+            columns={"_target_for_conflict_check": "binary_label"}
+        )
+        conflict_export.to_csv(
+            output / "conflicting_feature_records.csv",
+            index=False
+        )
+    else:
+        conflicting_feature_groups = 0
+        # Create an empty CSV with the expected columns for consistency.
+        pd.DataFrame(columns=[*X.columns, "binary_label"]).to_csv(
+            output / "conflicting_feature_records.csv",
+            index=False
+        )
+
+    audit["conflicting_feature_groups_hash_candidates"] = int(len(candidate_hashes))
+    audit["conflicting_feature_groups_exact"] = conflicting_feature_groups
+    audit["conflicting_feature_groups_method"] = (
+        "hash candidate screening followed by exact pandas feature-row grouping"
+    )
+
+    print(
+        "Hash candidate groups:", int(len(candidate_hashes)),
+        "| Exact conflicting feature groups:", conflicting_feature_groups,
+        flush=True
+    )
+
+    (output / "dataset_audit.json").write_text(
+        json.dumps(audit, indent=2, default=str)
+    )
+
+    print("Rows:", len(X),
+          "features before encoding:", X.shape[1])
+
     print("Class distribution:", audit["class_distribution"])
 
+    # --------------------------------------------------
+    # 2. Train / validation / test split
+    # --------------------------------------------------
+
     X_train, X_temp, y_train, y_temp = train_test_split(
-        X, y, test_size=cfg.test_size + cfg.val_size,
-        stratify=y, random_state=cfg.seed
-    )
-    test_fraction_of_temp = cfg.test_size / (cfg.test_size + cfg.val_size)
-    X_val, X_test, y_val, y_test = train_test_split(
-        X_temp, y_temp, test_size=test_fraction_of_temp,
-        stratify=y_temp, random_state=cfg.seed
+        X,
+        y,
+        test_size=cfg.test_size + cfg.val_size,
+        stratify=y,
+        random_state=cfg.seed
     )
 
+    test_fraction_of_temp = (
+        cfg.test_size / (cfg.test_size + cfg.val_size)
+    )
+
+    X_val, X_test, y_val, y_test = train_test_split(
+        X_temp,
+        y_temp,
+        test_size=test_fraction_of_temp,
+        stratify=y_temp,
+        random_state=cfg.seed
+    )
+
+    audit["split_seed"] = int(cfg.seed)
+    audit["split_ratios"] = {
+        "train": 1.0 - cfg.test_size - cfg.val_size,
+        "validation": cfg.val_size,
+        "test": cfg.test_size
+    }
+    audit["conflicting_feature_groups_method"] = "pandas row hash screening"
+
+    audit["split_rows"] = {
+        "train": int(len(X_train)),
+        "validation": int(len(X_val)),
+        "test": int(len(X_test))
+    }
+    (output / "dataset_audit.json").write_text(
+        json.dumps(audit, indent=2, default=str)
+    )
+
+    # --------------------------------------------------
+    # 3. Train-only preprocessing
+    # --------------------------------------------------
+
     preprocessor, _ = make_preprocessor(X_train)
-    X_train_np = np.asarray(preprocessor.fit_transform(X_train), dtype=np.float32)
-    X_val_np = np.asarray(preprocessor.transform(X_val), dtype=np.float32)
-    X_test_np = np.asarray(preprocessor.transform(X_test), dtype=np.float32)
+
+    X_train_np = np.asarray(
+        preprocessor.fit_transform(X_train),
+        dtype=np.float32
+    )
+
+    X_val_np = np.asarray(
+        preprocessor.transform(X_val),
+        dtype=np.float32
+    )
+
+    X_test_np = np.asarray(
+        preprocessor.transform(X_test),
+        dtype=np.float32
+    )
+
     feature_names = preprocessor.get_feature_names_out().tolist()
 
     bundle = {
@@ -490,69 +825,246 @@ def main():
         "target_column": args.target,
         "label_mapping": {"Benign": 0, "Attack": 1}
     }
-    joblib.dump(bundle, adv_dir / "preprocessing_bundle.joblib")
-    joblib.dump(bundle, baseline_dir / "preprocessing_bundle.joblib")
+
+    joblib.dump(
+        bundle,
+        adv_dir / "preprocessing_bundle.joblib"
+    )
+
+    joblib.dump(
+        bundle,
+        baseline_dir / "preprocessing_bundle.joblib"
+    )
+
+    # --------------------------------------------------
+    # 4. Save split indices
+    # --------------------------------------------------
 
     split_dir = output / "splits"
     split_dir.mkdir(exist_ok=True)
-    for name, idx in [("train", X_train.index), ("validation", X_val.index),
-                      ("test", X_test.index)]:
-        pd.Series(idx, name="original_row_index").to_csv(
-            split_dir / f"{name}_indices.csv", index=False
+
+    for name, idx in [
+        ("train", X_train.index),
+        ("validation", X_val.index),
+        ("test", X_test.index)
+    ]:
+        pd.Series(
+            idx,
+            name="original_row_index"
+        ).to_csv(
+            split_dir / f"{name}_indices.csv",
+            index=False
         )
 
+    # --------------------------------------------------
+    # 5. Create DataLoaders
+    # --------------------------------------------------
+
     def loader(a, b, shuffle):
-        ds = TensorDataset(torch.tensor(a, dtype=torch.float32),
-                           torch.tensor(np.asarray(b), dtype=torch.long))
-        return DataLoader(ds, batch_size=cfg.batch_size, shuffle=shuffle,
-                          num_workers=cfg.num_workers,
-                          pin_memory=(device.type == "cuda"))
+        ds = TensorDataset(
+            torch.tensor(a, dtype=torch.float32),
+            torch.tensor(np.asarray(b), dtype=torch.long)
+        )
+
+        return DataLoader(
+            ds,
+            batch_size=cfg.batch_size,
+            shuffle=shuffle,
+            num_workers=cfg.num_workers,
+            pin_memory=(device.type == "cuda")
+        )
 
     train_loader = loader(X_train_np, y_train, True)
     val_loader = loader(X_val_np, y_val, False)
     test_loader = loader(X_test_np, y_test, False)
 
+    # --------------------------------------------------
+    # 6. Prepare adversarial feature mask
+    # --------------------------------------------------
+
     mask = make_numeric_mask(feature_names, device)
     input_dim = X_train_np.shape[1]
 
-    baseline = CyberLensFFNN(input_dim, cfg.hidden1, cfg.hidden2).to(device)
-    baseline = train_baseline(baseline, train_loader, val_loader,
-                              cfg, device, baseline_dir)
+    # --------------------------------------------------
+    # 7. Train baseline FFNN
+    # --------------------------------------------------
 
-    adv_model = CyberLensFFNN(input_dim, cfg.hidden1, cfg.hidden2).to(device)
-    adv_model = train_adv_nn(adv_model, train_loader, val_loader,
-                             mask, cfg, device, adv_dir)
+    print("\nStarting baseline FFNN training...")
 
-    results = {"baseline": {}, "adv_nn": {}}
+    baseline = CyberLensFFNN(
+        input_dim,
+        cfg.hidden1,
+        cfg.hidden2
+    ).to(device)
+
+    baseline = train_baseline(
+        baseline,
+        train_loader,
+        val_loader,
+        cfg,
+        device,
+        baseline_dir
+    )
+
+    # --------------------------------------------------
+    # 8. Train ADV_NN
+    # --------------------------------------------------
+
+    print("\nStarting ADV_NN training...")
+
+    adv_model = CyberLensFFNN(
+        input_dim,
+        cfg.hidden1,
+        cfg.hidden2
+    ).to(device)
+
+    adv_model = train_adv_nn(
+        adv_model,
+        train_loader,
+        val_loader,
+        mask,
+        cfg,
+        device,
+        adv_dir
+    )
+
+    # --------------------------------------------------
+    # 9. Run attack implementation diagnostics
+    # --------------------------------------------------
+
+    diagnostic_batch = next(iter(test_loader))
+    diag_x, diag_y = diagnostic_batch
+    diag_x = diag_x[:256].to(device)
+    diag_y = diag_y[:256].to(device)
+
+    print("\\nRunning attack diagnostics...", flush=True)
+
+    for model_name, model in [
+        ("baseline", baseline),
+        ("adv_nn", adv_model)
+    ]:
+        print(f"\\nDiagnosing {model_name}", flush=True)
+        inspect_attack(
+            model, diag_x, diag_y, mask,
+            epsilon=0.10, cfg=cfg, device=device
+        )
+
+    # --------------------------------------------------
+    # 10. Evaluate both models on clean test data
+    # --------------------------------------------------
+
+    results = {
+        "baseline": {},
+        "adv_nn": {}
+    }
+
+    print("\nEvaluating clean test performance...")
+
     results["baseline"]["clean"] = evaluate(
-        baseline, test_loader, mask, device, None, 0.0, cfg
+        baseline,
+        test_loader,
+        mask,
+        device,
+        None,
+        0.0,
+        cfg
     )
+
     results["adv_nn"]["clean"] = evaluate(
-        adv_model, test_loader, mask, device, None, 0.0, cfg
+        adv_model,
+        test_loader,
+        mask,
+        device,
+        None,
+        0.0,
+        cfg
     )
+
+    # --------------------------------------------------
+    # 10. Evaluate both models under FGSM and PGD
+    # --------------------------------------------------
 
     for eps in args.eval_epsilons:
-        results["adv_nn"][f"fgsm_eps_{eps}"] = evaluate(
-            adv_model, test_loader, mask, device, "fgsm", eps, cfg
-        )
-        results["adv_nn"][f"pgd_eps_{eps}"] = evaluate(
-            adv_model, test_loader, mask, device, "pgd", eps, cfg
-        )
 
-    (output / "evaluation_results.json").write_text(
+        print(f"\nEvaluating adversarial epsilon: {eps}")
+
+        for model_name, model in [
+            ("baseline", baseline),
+            ("adv_nn", adv_model)
+        ]:
+
+            print(f"Model: {model_name}")
+
+            # FGSM evaluation
+            results[model_name][f"fgsm_eps_{eps}"] = evaluate(
+                model,
+                test_loader,
+                mask,
+                device,
+                "fgsm",
+                eps,
+                cfg
+            )
+
+            # PGD evaluation
+            results[model_name][f"pgd_eps_{eps}"] = evaluate(
+                model,
+                test_loader,
+                mask,
+                device,
+                "pgd",
+                eps,
+                cfg
+            )
+
+            # Multi-restart PGD: retain the highest-loss candidate per sample.
+            results[model_name][f"pgd_multi_eps_{eps}"] = evaluate(
+                model,
+                test_loader,
+                mask,
+                device,
+                "pgd_multi",
+                eps,
+                cfg
+            )
+
+    # --------------------------------------------------
+    # 11. Save evaluation results
+    # --------------------------------------------------
+
+    results_path = output / "evaluation_results.json"
+
+    results_path.write_text(
         json.dumps(results, indent=2)
     )
 
+    print("\nEvaluation results saved:", results_path)
+
+    # --------------------------------------------------
+    # 12. Save model metadata
+    # --------------------------------------------------
+
     metadata = {
         "model": "CyberLens_ADV_NN",
-        "architecture": [input_dim, cfg.hidden1, cfg.hidden2, 2],
+        "architecture": [
+            input_dim,
+            cfg.hidden1,
+            cfg.hidden2,
+            2
+        ],
         "task": "binary_classification",
         "seed": cfg.seed,
         "epochs_requested": cfg.epochs,
         "batch_size": cfg.batch_size,
         "epsilon_max": cfg.epsilon_max,
         "pgd_steps": cfg.pgd_steps,
-        "pgd_step_size": cfg.pgd_step_size,
+        "pgd_step_size_schedule": "epsilon / 4",
+        "pgd_restarts": cfg.pgd_restarts,
+        "curriculum_ramp_epochs": cfg.curriculum_ramp_epochs,
+        "curriculum_schedule": "linear ramp to epsilon_max, then hold",
+        "attack_perturbation_space": "standardized numeric features only",
+        "evaluation_attacks": ["clean", "fgsm", "pgd", "pgd_multi"],
+        "checkpoint_selection": "lowest clean validation cross-entropy",
         "lambda_align": cfg.lambda_align,
         "lambda_smooth": cfg.lambda_smooth,
         "feature_names": feature_names,
@@ -562,7 +1074,11 @@ def main():
         "device": str(device),
         "cuda_version": torch.version.cuda
     }
-    (adv_dir / "model_metadata.json").write_text(json.dumps(metadata, indent=2))
+
+    (adv_dir / "model_metadata.json").write_text(
+        json.dumps(metadata, indent=2)
+    )
+
     print("\nTraining and evaluation complete.")
     print("Artifacts:", output.resolve())
 
