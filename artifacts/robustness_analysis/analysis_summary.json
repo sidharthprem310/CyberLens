@@ -1,0 +1,43 @@
+{
+  "assessment": "ADV_NN clearly outperforms baseline on tested feature-space attacks, but strong/general robustness is not established.",
+  "test_rows": 45926,
+  "dataset_rows_after_dedup": 306173,
+  "hardware": {
+    "device": "cuda",
+    "gpu": "NVIDIA GeForce RTX 3090",
+    "torch_version": "2.11.0+cu128",
+    "cuda_version": "12.8"
+  },
+  "selected_pgd_comparison_epsilon_0_10": {
+    "baseline_accuracy": 0.5280015677394069,
+    "adv_nn_accuracy": 0.970256499586291,
+    "accuracy_delta_pp": 44.22549318468841,
+    "baseline_attack_recall": 0.2703901437371663,
+    "adv_nn_attack_recall": 0.9968788501026694,
+    "attack_recall_delta_pp": 72.64887063655031
+  },
+  "data_quality_warnings": {
+    "removed_full_row_duplicates": 141742,
+    "exact_conflicting_feature_groups": 156,
+    "conflicting_groups_crossing_splits": 73,
+    "conflicting_rows_crossing_splits": 177,
+    "split_index_overlap": false
+  },
+  "gradient_masking": "Not confirmed. Nonzero gradients and rising PGD CE argue against dead gradients; unusually stable decisions warrant independent attack validation.",
+  "alignment_term": {
+    "lambda_align": 0.01,
+    "logged_range": [
+      2.635493430014941e-11,
+      3.647741950479453e-10
+    ],
+    "interpretation": "scalar contribution is negligible relative to total loss"
+  },
+  "checkpoint_recommendation": "Retain existing checkpoints; no retraining currently required.",
+  "next_steps": [
+    "independent white-box attack and step-size/iteration sweep",
+    "per-example restart diversity and stronger/alternative losses",
+    "transfer attack",
+    "conflict-group-aware split sensitivity and documented label handling",
+    "then proceed to SHAP explanation-stability with frozen artifacts"
+  ]
+}
